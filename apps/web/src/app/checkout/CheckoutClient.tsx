@@ -384,7 +384,7 @@ export default function CheckoutClient() {
   return (
     <div className="min-h-screen bg-background">
       {/* Header */}
-      <div className="border-b border-border/50 bg-background/80 backdrop-blur-md sticky top-0 z-50">
+      <div className="border-b border-border/50 bg-background/80 backdrop-blur-md sticky top-0 z-20">
         <div className="container mx-auto px-4 lg:px-8 max-w-5xl py-4 flex items-center gap-4">
           <Link
             href="/pricing"
