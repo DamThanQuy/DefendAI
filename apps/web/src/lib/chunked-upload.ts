@@ -343,10 +343,10 @@ function putDirectMinio(
     }
     const xhr = new XMLHttpRequest();
     xhr.open("PUT", url, true);
-    // Timeout 90s cho chunk 64MB để tránh treo vô hạn nếu connection bị stall
-    xhr.timeout = 90_000;
+    // Timeout 300s (5 phút) cho chunk 64MB để chịu được đường truyền chậm qua Tailscale Funnel
+    xhr.timeout = 300_000;
     xhr.ontimeout = () => {
-      reject(new Error(`Direct PUT part ${partNumber} timed out after 90s`));
+      reject(new Error(`Direct PUT part ${partNumber} timed out after 300s`));
     };
 
     if (onProgress && xhr.upload) {
