@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { Maximize2, Minimize2 } from "lucide-react";
 import { PERSONAS } from "@/lib/constants";
 import { MarkdownMessage } from "./MarkdownMessage";
-import { MessageContentScroll } from "@/components/features/mock-room/MessageContentScroll";
+import { MessageContentScroll, type MessageSection } from "@/components/features/mock-room/MessageContentScroll";
 
 export interface WorkspaceChatItem {
   id: number;
@@ -656,7 +656,23 @@ export default function WorkspaceChat({
         )}
 
         <div className="relative flex-1 min-h-0">
-      <div ref={chatScrollRef} className="absolute inset-0 overflow-y-auto p-5 flex flex-col gap-4 custom-scrollbar">
+          {!chatLoading && chatItems.length > 0 && (
+            <div className="absolute left-2 top-4 z-20 hidden sm:flex flex-col items-center">
+              <MessageContentScroll
+                content=""
+                messageId={activeConvId || "workspace-chat"}
+                sections={chatItems.map((t): MessageSection => ({
+                  id: `turn-${t.id}`,
+                  title: t.question,
+                  shortTitle: t.question.length > 40 ? `${t.question.slice(0, 38)}...` : t.question,
+                  level: 2,
+                  type: "heading",
+                }))}
+                scrollContainerRef={chatScrollRef}
+              />
+            </div>
+          )}
+      <div ref={chatScrollRef} className="absolute inset-0 overflow-y-auto p-5 sm:pl-12 flex flex-col gap-4 custom-scrollbar">
         <div className={`flex flex-col gap-4 w-full flex-1 ${isFullscreen ? "max-w-4xl mx-auto" : ""}`}>
         {chatLoading ? (
           <p className="text-zinc-500 text-[13px] text-center py-8">Đang tải hội thoại...</p>
@@ -666,21 +682,12 @@ export default function WorkspaceChat({
           </div>
         ) : (
           chatItems.map((turn) => (
-            <div key={turn.id} className="flex flex-col gap-1.5">
+            <div key={turn.id} id={`turn-${turn.id}`} className="flex flex-col gap-1.5">
               <div className="self-end max-w-[85%] bg-primary text-primary-foreground rounded-2xl rounded-br-md px-4 py-2.5 text-[14px] leading-relaxed whitespace-pre-wrap">
                 {turn.question}
               </div>
               {turn.status === "completed" && turn.answer ? (
-                <div className="self-start max-w-[90%] flex items-start gap-2.5 w-full">
-                  <div className="sticky top-4 shrink-0 z-10 flex flex-col items-center">
-                    <MessageContentScroll
-                      content={turn.answer}
-                      messageId={turn.id}
-                      scrollContainerRef={chatScrollRef}
-                      turnPrompt={turn.question}
-                    />
-                  </div>
-                  <div className="flex-1 min-w-0 bg-zinc-800/70 border border-zinc-700/50 rounded-2xl rounded-bl-md px-4 py-2.5">
+                <div className="self-start max-w-[85%] bg-zinc-800/70 border border-zinc-700/50 rounded-2xl rounded-bl-md px-4 py-2.5">
                     {/* Markdown render (ChatGPT-style): heading, bold, list, bảng... */}
                     <MarkdownMessage content={turn.answer} messageId={turn.id} />
                     {turn.citations && turn.citations.length > 0 && (
@@ -690,7 +697,6 @@ export default function WorkspaceChat({
                         ))}
                       </div>
                     )}
-                  </div>
                 </div>
               ) : turn.status === "failed" ? (
                 <div className="self-start max-w-[85%] bg-red-500/10 border border-red-500/20 rounded-2xl rounded-bl-md px-4 py-2.5 text-red-400 text-[12px]">
