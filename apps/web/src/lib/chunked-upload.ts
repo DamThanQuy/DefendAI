@@ -282,20 +282,38 @@ async function waitForOnline(
 }
 
 /**
+ * Mặc định giữ hostname MinIO của deployment hiện tại. Khi chuyển endpoint,
+ * cấu hình danh sách hostname chính xác qua meta tag `direct-minio-hosts`.
+ */
+const DEFAULT_DIRECT_MINIO_HOSTS = [
+  "tkm1.taildec640.ts.net",
+  "friend-vm.taildec640.ts.net",
+];
+
+function directMinioHosts(): ReadonlySet<string> {
+  const meta = typeof document !== "undefined"
+    ? document.querySelector('meta[name="direct-minio-hosts"]')
+    : null;
+  const configured = meta?.getAttribute("content")?.split(",")
+    .map((host) => host.trim().toLowerCase())
+    .filter(Boolean);
+  return new Set(configured?.length ? configured : DEFAULT_DIRECT_MINIO_HOSTS);
+}
+
+/**
  * Kiểm tra xem presigned URL có phải là public endpoint (MinIO funnel) hay không.
  * Nếu có → browser có thể PUT trực tiếp, bypass Vercel BFF proxy → nhanh hơn.
- * Chỉ áp dụng cho HTTPS URL từ taildec640.ts.net (Tailscale funnel).
+ *
+ * So khớp exact hostname (không tính subdomain lạ) để tránh nhầm hostname lừa
+ * như `cloudflare.example.com` hoặc `evil-defendai.dev` — chỉ các host
+ * chuyên dụng mới cho phép PUT trực tiếp dữ liệu nhạy cảm.
  */
 function isPublicMinioUrl(url: string): boolean {
   try {
     const u = new URL(url);
     return (
       u.protocol === "https:" &&
-      (u.hostname.includes("taildec640.ts.net") ||
-        u.hostname.includes("trycloudflare.com") ||
-        u.hostname.includes("r2.cloudflarestorage.com") ||
-        u.hostname.includes("cloudflare") ||
-        u.hostname.includes("defendai.dev"))
+      directMinioHosts().has(u.hostname)
     );
   } catch {
     return false;
@@ -325,6 +343,48 @@ function getDirectBackendUrl(): string | null {
 }
 
 /**
+ * Timeout cho 1 direct PUT, theo kích thước chunk.
+ *
+ * Bản cũ để cố định 90s: đúng cho chunk 64MB trên đường truyền ~1.4 MB/s, nhưng
+ * trên mạng chập hơn (0.3 MB/s qua Tailscale Funnel) thì chunk 64MB cần ~213s → PUT
+ * bị abort oan giữa chừng, rồi retry lại từ đầu (làm chậm thêm).
+ *
+ * Giả định sàn 200 KiB/s (chập nhất thường gặp trên VPN) và trần 5 phút:
+ *   64MB  → ~327s → cắt ở 300s
+ *    8MB  → ~41s
+ *   512KB → ~3s
+ */
+function directPutTimeoutMs(size: number): number {
+  const FLOOR_BPS = 200 * 1024;
+  const derived = Math.ceil((size / FLOOR_BPS) * 1000);
+  return Math.min(Math.max(derived, 15_000), 300_000);
+}
+
+/** Lỗi thường gặp khi PUT trực tiếp lên MinIO — phân loại để retry đúng cách. */
+type DirectPutFailure = "timeout" | "aborted" | "network" | "expired" | "forbidden" | "other";
+
+/** Lỗi direct PUT mang theo phân loại, để vòng retry ứng xử đúng. */
+class DirectPutError extends Error {
+  readonly kind: DirectPutFailure;
+  readonly partNumber: number;
+  constructor(message: string, kind: DirectPutFailure, partNumber: number) {
+    super(message);
+    this.name = "DirectPutError";
+    this.kind = kind;
+    this.partNumber = partNumber;
+  }
+}
+
+/** MinIO/S3 dùng 403 cho cả "signature hết hạn" lẫn "không đủ quyền".
+ * Lỗi hết hạn là TẠM THỜI — cấp URL mới rồi thử lại, đừng bỏ cả upload. */
+function isExpiredSignature(xhr: XMLHttpRequest): boolean {
+  const ct = xhr.getResponseHeader("Content-Type") ?? "";
+  if (!ct.includes("xml") && !ct.includes("text")) return false;
+  const body = xhr.responseText ?? "";
+  return body.includes("SignatureExpired") || body.includes("RequestExpired");
+}
+
+/**
  * PUT trực tiếp lên MinIO / Cloudflare R2 presigned URL (không qua proxy).
  * Sử dụng XMLHttpRequest để bắt sự kiện xhr.upload.onprogress cho phép hiển thị
  * thanh tiến trình byte-level mượt mà theo thời gian thực (đặc biệt cho chunk 64MB).
@@ -341,12 +401,21 @@ function putDirectMinio(
     if (signal.aborted) {
       return reject(new DOMException("Upload aborted", "AbortError"));
     }
+    const timeoutMs = directPutTimeoutMs(body.size);
     const xhr = new XMLHttpRequest();
     xhr.open("PUT", url, true);
-    // Timeout 300s (5 phút) cho chunk 64MB để chịu được đường truyền chậm qua Tailscale Funnel
-    xhr.timeout = 300_000;
+    // Standby đã dùng 300s cho chunk 64MB; giữ giới hạn đó và thu ngắn
+    // timeout theo kích thước với chunk nhỏ hơn.
+    xhr.timeout = timeoutMs;
     xhr.ontimeout = () => {
-      reject(new Error(`Direct PUT part ${partNumber} timed out after 300s`));
+      reject(
+        new DirectPutError(
+          `Direct PUT part ${partNumber} timed out after ${Math.round(timeoutMs / 1000)}s `
+          + `(chunk ${(body.size / (1024 * 1024)).toFixed(1)} MB)`,
+          "timeout",
+          partNumber,
+        ),
+      );
     };
 
     if (onProgress && xhr.upload) {
@@ -369,17 +438,42 @@ function putDirectMinio(
         } else {
           resolve(cleanEtag);
         }
+      } else if (xhr.status === 403) {
+        reject(
+          new DirectPutError(
+            `Direct PUT part ${partNumber} rejected: ${xhr.status} `
+            + `${isExpiredSignature(xhr) ? "(presigned URL expired)" : "(forbidden)"}`,
+            isExpiredSignature(xhr) ? "expired" : "forbidden",
+            partNumber,
+          ),
+        );
+      } else if (xhr.status === 401) {
+        reject(
+          new DirectPutError(
+            `Direct PUT part ${partNumber} unauthorized`,
+            "forbidden",
+            partNumber,
+          ),
+        );
       } else {
         reject(
-          new Error(
+          new DirectPutError(
             `Direct PUT part ${partNumber} failed: ${xhr.status} ${xhr.statusText}`,
+            "other",
+            partNumber,
           ),
         );
       }
     };
 
     xhr.onerror = () => {
-      reject(new TypeError(`Direct PUT part ${partNumber} failed: network error`));
+      reject(
+        new DirectPutError(
+          `Direct PUT part ${partNumber} failed: network error`,
+          "network",
+          partNumber,
+        ),
+      );
     };
 
     const onAbort = () => {
@@ -448,6 +542,43 @@ async function putChunkViaBackend(
   }
 }
 
+/** Giới hạn payload của Vercel Serverless proxy (BFF) — chunk lớn hơn sẽ 413. */
+const PROXY_MAX_PAYLOAD_BYTES = 4.5 * 1024 * 1024;
+
+/** S3 Signature V4: làm mới URL trước khi hết hạn, kể cả khi CORS che lỗi 403. */
+function presignedUrlExpiresSoon(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    const signedAt = parsed.searchParams.get("X-Amz-Date");
+    const lifetime = Number(parsed.searchParams.get("X-Amz-Expires"));
+    if (!signedAt || !Number.isFinite(lifetime) || lifetime <= 0) return false;
+    const match = /^(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})Z$/.exec(signedAt);
+    if (!match) return false;
+    const [, year, month, day, hour, minute, second] = match;
+    const issued = Date.UTC(+year, +month - 1, +day, +hour, +minute, +second);
+    return Date.now() >= issued + lifetime * 1000 - 5 * 60 * 1000;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Lỗi mà retry KHÔNG thể cứu được — chủ yếu từ đường proxy (BFF/FastAPI),
+ * nơi response có status rõ ràng: 401/403 (thiếu/kém quyền), 400/412
+ * (sai checksum, sai kích thước part). Với các lỗi này, đợi rồi thử lại chỉ
+ * tốn thêm thời gian mà kết quả vẫn thế.
+ *
+ * Lỗi mạng (timeout/offline/network error, 429, 5xx) vẫn được retry bình thường.
+ */
+function isPermanentPutError(err: unknown): boolean {
+  const m = typeof err === "string" ? err : (err as Error | undefined)?.message ?? "";
+  const status = Number(/: (\d{3})/.exec(m)?.[1]);
+  if (Number.isFinite(status)) {
+    return status === 400 || status === 401 || status === 403 || status === 412;
+  }
+  return false;
+}
+
 async function putChunk(
   url: string,
   body: Blob,
@@ -455,6 +586,7 @@ async function putChunk(
   signal: AbortSignal,
   uploadId?: string,
   onProgress?: (bytesLoaded: number) => void,
+  onUrlExpired?: () => Promise<string | null>,
 ): Promise<string> {
   let lastError: unknown;
 
@@ -462,19 +594,38 @@ async function putChunk(
     if (signal.aborted) {
       throw new DOMException("Upload aborted", "AbortError");
     }
+    if (uploadId && onUrlExpired && isPublicMinioUrl(url) && presignedUrlExpiresSoon(url)) {
+      const fresh = await onUrlExpired();
+      if (!fresh) throw new Error(`Cannot refresh expired URL for part ${partNumber}`);
+      url = fresh;
+    }
     try {
       // ── Strategy 1: Direct MinIO / Cloudflare R2 (public presigned URL) ──
       // Khi đã có presigned URL công khai (Cloudflare R2 / MinIO funnel), đẩy TRỰC TIẾP
       // là con đường nhanh nhất và ổn định nhất, không phụ thuộc vào kết nối tới backend.
-      const canTryDirect = uploadId && isPublicMinioUrl(url);
-
-      if (canTryDirect) {
+      if (isPublicMinioUrl(url)) {
         try {
           return await putDirectMinio(url, body, partNumber, signal, onProgress);
         } catch (directErr) {
-          // Nếu chunk > 4.5 MB, Vercel Serverless proxy CHẮC CHẮN bị lỗi 413 Payload Too Large.
-          // Tuyệt đối không fallback sang proxy path, mà để vòng retry thử lại Direct R2/MinIO.
-          if (body.size > 4 * 1024 * 1024) {
+          const kind = (directErr as DirectPutError | undefined)?.kind;
+          // Presigned URL hết hạn (403 SignatureExpired) là lỗi TẠM THỜI —
+          // cấp URL mới rồi thử lại. Cần gọi API nên chỉ làm khi còn attempt,
+          // và chỉ khi có uploadId (URL do BE ký).
+          if (kind === "expired" && uploadId && onUrlExpired && attempt < MAX_RETRIES) {
+            try {
+              const fresh = await onUrlExpired();
+              if (fresh) {
+                url = fresh;
+                console.warn(`Part ${partNumber}: refreshed expired presigned URL`);
+                continue;
+              }
+            } catch (refreshErr) {
+              console.warn(`Part ${partNumber}: URL refresh failed:`, refreshErr);
+            }
+          }
+          // Chunk lớn hơn giới hạn proxy → BFF chắc chắn 413. Không fallback;
+          // để vòng retry thử lại Direct R2/MinIO.
+          if (body.size > PROXY_MAX_PAYLOAD_BYTES) {
             console.warn(
               `Direct PUT part ${partNumber} failed (${(body.size / (1024 * 1024)).toFixed(1)} MB), retrying direct upload:`,
               directErr,
@@ -508,7 +659,7 @@ async function putChunk(
       }
 
       // ── Strategy 3: Proxy path (BFF → FastAPI → MinIO) ──
-      if (body.size > 4.5 * 1024 * 1024) {
+      if (body.size > PROXY_MAX_PAYLOAD_BYTES) {
         throw new Error(
           `Chunk ${(body.size / (1024 * 1024)).toFixed(1)} MB exceeds Vercel 4.5MB limit. Direct R2/MinIO upload required.`,
         );
@@ -561,16 +712,24 @@ async function putChunk(
     } catch (err) {
       if ((err as any)?.name === "AbortError") throw err;
       lastError = err;
+
+      // Không đốt retry vào lỗi vĩnh viễn: URL sai/kém quyền/sai checksum sẽ
+      // thất bại y hệt ở mọi lần thử. Chỉ mất ~2 phút retry vô ích thay vì
+      // ~8 lần với backoff dài.
+      if (isPermanentPutError(err)) {
+        throw err;
+      }
+
       if (attempt < MAX_RETRIES) {
         // Backoff luỹ thừa (1s, 2s, 4s, 8s, 16s, 30s...) chặn ở MAX_BACKOFF_MS.
+        // Cộng thêm jitter ngẫu nhiên để các worker song song không cùng nhau
+        // retry một lúc, gây "thundering herd" đè thêm đường truyền.
         // Nếu trình duyệt báo đang offline (rớt mạng/DNS), chờ cho tới khi
         // trực tuyến trở lại (hoặc hết budget chờ) rồi mới retry — tránh đốt
         // hết số lần thử trong vài giây khi mạng chưa hồi.
         await waitForOnline(signal);
-        const delay = Math.min(
-          MAX_BACKOFF_MS,
-          1000 * Math.pow(2, attempt - 1),
-        );
+        const base = 1000 * Math.pow(2, attempt - 1);
+        const delay = Math.min(MAX_BACKOFF_MS, base) + Math.random() * 1000;
         await sleep(delay, signal);
       }
     }
@@ -622,6 +781,10 @@ export class ChunkedUploader {
     const { file, options } = this;
     const signal = options.signal ?? new AbortController().signal;
 
+    if (signal.aborted) {
+      throw new DOMException("Upload aborted", "AbortError");
+    }
+
     // 1. Thử resume session cũ trước khi init mới.
     const resumed = await this.tryResume(file, signal);
     if (!resumed) {
@@ -648,6 +811,9 @@ export class ChunkedUploader {
     await this.uploadAllParts(signal);
 
     // 3. Complete
+    if (signal.aborted) {
+      throw new DOMException("Upload aborted", "AbortError");
+    }
     const partsList = Array.from(this.etags.entries())
       .sort(([a], [b]) => a - b)
       .map(([PartNumber, ETag]) => ({ PartNumber, ETag }));
@@ -743,6 +909,54 @@ export class ChunkedUploader {
     }
   }
 
+  /**
+   * Cấp lại presigned URL mới cho một part (URL hết hạn giữa chừng upload dài).
+   * Gọi `POST /multipart/{id}/refresh` → cập nhật URL trong `this.parts` + trả
+   * URL mới cho vòng retry dùng ngay. Trả null nếu refresh thất bại — caller
+   * sẽ thử lại lần sau thay vì dừng hẳn.
+   */
+  private async refreshPartUrl(partNumber: number): Promise<string | null> {
+    if (!this.uploadId) return null;
+    const token = await apiGetToken();
+    try {
+      const res = await fetch(
+        `/api/documents/multipart/${this.uploadId}/refresh`,
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
+          body: JSON.stringify({ part_numbers: [partNumber] }),
+        },
+      );
+      if (!res.ok) return null;
+      const data = (await res.json()) as {
+        parts?: { part_number: number; url: string }[];
+      };
+      const fresh = data.parts?.find((p) => p.part_number === partNumber)
+        ?? data.parts?.[0];
+      if (!fresh?.url) return null;
+      // Cập nhật `this.parts` để lần upload tiếp theo trong resume cũng dùng
+      // URL mới, và ghi lại localStorage để reload trang không dùng lại URL
+      // đã hết hạn rồi mới fail→refresh lần nữa.
+      const target = this.parts.find((p) => p.part_number === partNumber);
+      if (target) target.url = fresh.url;
+      if (target) {
+        saveResumeState(this.file, {
+          uploadId: this.uploadId,
+          chunkSize: this.chunkSize,
+          partsExpected: this.parts.length,
+          checksummed: true,
+          parts: this.parts,
+        });
+      }
+      return fresh.url;
+    } catch {
+      return null;
+    }
+  }
+
   private async uploadAllParts(signal: AbortSignal): Promise<void> {
     const { concurrency } = this.options;
     const total = this.parts.length;
@@ -758,9 +972,24 @@ export class ChunkedUploader {
       this.options.onProgress(totalLoaded, this.file.size);
     };
 
+    // Controller nội bộ: khi MỘT worker thất bại, huỷ luôn các worker còn lại.
+    // Trước đây dùng `Promise.all` không huỷ peer — các worker đồng nghiệp vẫn
+    // tiếp tục đẩy byte (và gọi onProgress) dù upload đã chắc chắn thất bại,
+    // gây lãng phí băng thông và progress hiển thị sai.
+    const internal = new AbortController();
+    const onOuterAbort = () => internal.abort(new DOMException("Upload aborted", "AbortError"));
+    if (signal.aborted) {
+      internal.abort(new DOMException("Upload aborted", "AbortError"));
+    } else {
+      signal.addEventListener("abort", onOuterAbort, { once: true });
+    }
+    const workSignal = internal.signal;
+
+    let firstFailure: unknown = null;
+
     const worker = async () => {
       while (partIndex < total) {
-        if (signal.aborted) return;
+        if (workSignal.aborted) return;
         const myIndex = partIndex++;
         const part = this.parts[myIndex];
 
@@ -779,32 +1008,62 @@ export class ChunkedUploader {
           emitProgress();
         };
 
-        const etag = await putChunk(
-          part.url,
-          blob,
-          part.part_number,
-          signal,
-          this.uploadId,
-          onPartProgress,
-        );
-        this.etags.set(part.part_number, etag);
-        activeBytesMap.delete(part.part_number);
-        this.bytesUploaded += end - start;
-        emitProgress();
-        this.options.onPartUploaded(part.part_number, total);
+        try {
+          const etag = await putChunk(
+            part.url,
+            blob,
+            part.part_number,
+            workSignal,
+            this.uploadId,
+            onPartProgress,
+            () => this.refreshPartUrl(part.part_number),
+          );
+          if (workSignal.aborted) return;
+          this.etags.set(part.part_number, etag);
+          activeBytesMap.delete(part.part_number);
+          this.bytesUploaded += end - start;
+          emitProgress();
+          this.options.onPartUploaded(part.part_number, total);
+        } catch (err) {
+          if ((err as { name?: string })?.name === "AbortError" && signal.aborted) return;
+          if (firstFailure === null) firstFailure = err;
+          internal.abort(err instanceof Error ? err : new Error(String(err)));
+          return;
+        }
 
         // Giãn cách nghỉ giữa các chunk (nếu bật chế độ tiết kiệm băng thông)
         if (this.options.delayBetweenChunksMs > 0 && partIndex < total) {
-          await sleep(this.options.delayBetweenChunksMs, signal);
+          await sleep(this.options.delayBetweenChunksMs, workSignal);
         }
       }
     };
 
-    // Chạy N workers song song
-    const workers = Array.from({ length: Math.min(concurrency, total) }, () =>
-      worker(),
-    );
-    await Promise.all(workers);
+    try {
+      // Concurrency không hợp lệ (0/âm) từng tạo 0 worker rồi fail với
+      // "Missing ETags" khó hiểu. Validate sớm ở đây.
+      const workerCount = Math.max(1, Math.min(concurrency, total || 1));
+      if (total === 0) throw new Error("No parts to upload (session has 0 parts)");
+
+      // Chạy N workers song song; `allSettled` để không throw trước khi dọn dẹp.
+      const workers = Array.from({ length: workerCount }, () => worker());
+      const results = await Promise.allSettled(workers);
+
+      if (results.some((r) => r.status === "rejected" && firstFailure === null)) {
+        firstFailure =
+          results.find((r) => r.status === "rejected") !== undefined
+            ? (results.find((r) => r.status === "rejected") as PromiseRejectedResult).reason
+            : null;
+      }
+    } finally {
+      signal.removeEventListener("abort", onOuterAbort);
+    }
+
+    if (firstFailure !== null) {
+      throw firstFailure;
+    }
+    if (signal.aborted) {
+      throw new DOMException("Upload aborted", "AbortError");
+    }
   }
 }
 

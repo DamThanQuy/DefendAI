@@ -201,11 +201,13 @@ export function UploadZone({
       const token = localStorage.getItem("access_token");
       if (file.size >= CHUNKED_THRESHOLD) {
         // File lớn → dùng chunked (S3 Multipart) qua MinIO presigned URLs.
-        // Cố định chế độ "Chống lag": 1 luồng tuần tự, nghỉ 0.5s giữa các chunk
-        // để tránh nghẽn băng thông WiFi gia đình.
+        // Concurrency 4 + không delay: file 9GB với chunk 64MB chỉ cần ~145 phần;
+        // chạy tuần tự 1-by-1 cộng nghỉ 0.5s/chunk là một nguồn làm chậm lớn
+        // (round-trip + idle time). 4 luồng song song trên một kết nối TCP
+        // thường giúp lấp đầy băng thông tốt hơn mà không quá tải mạng yếu.
+        // Mỗi part vẫn giữ timeout/retry riêng nên luồng chết không kéo cả upload.
         uploader = new ChunkedUploader(file, {
-          concurrency: 1,
-          delayBetweenChunksMs: 500,
+          concurrency: 4,
           signal: ac.signal,
           onProgress: (uploaded, total) => {
             updateProgress(uploaded, total);

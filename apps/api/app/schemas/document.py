@@ -89,6 +89,27 @@ class MultipartCompleteResponse(BaseModel):
     size: int
 
 
+class MultipartRefreshRequest(BaseModel):
+    """Yêu cầu cấp lại presigned URL cho các part còn thiếu.
+
+    Presigned URL chỉ có hạn 1 giờ, nhưng upload file vài GB trên mạng chậm
+    có thể kéo dài vài giờ → URL hết hạn giữa chừng. Client gửi danh sách part
+    cần upload, backend ký URL mới cho đúng những part đó.
+    """
+    part_numbers: list[int] = Field(
+        ...,
+        min_length=1,
+        max_length=10000,
+        description="Số part cần URL mới (1-based)",
+    )
+
+
+class MultipartRefreshResponse(BaseModel):
+    """Response: danh sách URL mới tương ứng các part đã yêu cầu."""
+    upload_id: str
+    parts: list[MultipartPartInfo]
+
+
 class MultipartStatusResponse(BaseModel):
     """Trạng thái hiện tại của session — dùng để resume."""
     upload_id: str

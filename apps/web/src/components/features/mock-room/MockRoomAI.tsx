@@ -442,7 +442,7 @@ export default function MockRoomAI() {
         // File lớn (>= 4MB, kể cả ZIP vài GB): dùng S3 multipart chunked upload trực tiếp MinIO
         setUploadStatusText("Đang tải lên qua S3 Multipart...");
         const uploader = new ChunkedUploader(file, {
-          concurrency: 3,
+          concurrency: 4,
           onProgress: (uploaded, total) => {
             const pct = Math.round((uploaded / total) * 100);
             setUploadProgress(pct);

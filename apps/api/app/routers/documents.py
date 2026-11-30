@@ -52,6 +52,8 @@ from app.schemas.document import (
     MultipartCompleteRequest,
     MultipartCompleteResponse,
     MultipartStatusResponse,
+    MultipartRefreshRequest,
+    MultipartRefreshResponse,
 )
 from app.services.storage import (
     save_doc,
@@ -158,6 +160,22 @@ MAGIC_BYTES = {
     b"MZ": ".exe",
 }
 
+# Map ngược: extension → [các magic byte hợp lệ]. `MAGIC_BYTES` ở trên bị map
+# ngược (extension → chữ ký đầu file), nên ở mọi chỗ cần tra cứu theo extension
+# PHẢI dùng EXTENSION_MAGIC_SIGNATURES. Tra cứu `MAGIC_BYTES[ext]` luôn trả về
+# None (key của dict là bytes, không phải extension) → check bị bỏ qua âm thầm.
+EXTENSION_MAGIC_SIGNATURES = {
+    ".pdf": [b"%PDF"],
+    ".zip": [b"PK\x03\x04"],
+    ".rar": [b"Rar!\x1a\x07\x00", b"Rar!\x1a\x07\x01\x00"],
+    ".doc": [b"\xd0\xcf\x11\xe0"],
+    # DOCX/PPTX là ZIP (OOXML) nên chấp nhận mọi chữ ký ZIP, kể cả các
+    # container khác dùng PK header (jar, apk...) vì phần verify sâu hơn
+    # (EOCD / mở thử archive) thuộc về endpoint /contents.
+    ".docx": [b"PK\x03\x04"],
+    ".pptx": [b"PK\x03\x04"],
+}
+
 
 def _validate_magic_bytes(content: bytes, expected_ext: str) -> None:
     if len(content) < 4:
@@ -200,7 +218,7 @@ async def _verify_uploaded_object_integrity(
     log = logging.getLogger(__name__)
 
     ext = Path(filename).suffix.lower()
-    expected_magic = MAGIC_BYTES.get(ext)
+    expected_magics = EXTENSION_MAGIC_SIGNATURES.get(ext, [])
 
     # 0. So sánh kích thước object thực tế trên MinIO với expected_size.
     # Nếu lệch → có part bị cụt/thừa bytes khi ghép (rớt mạng giữa chừng PUT).
@@ -218,19 +236,23 @@ async def _verify_uploaded_object_integrity(
         )
         return False
 
-    # 1. Check 4 bytes đầu (magic).
+    # 1. Check tối đa 8 bytes đầu (RAR 5 cần đủ 8 bytes).
     try:
         head = await get_range(
-            settings.minio.bucket, storage_key, 0, 3,
+            settings.minio.bucket, storage_key, 0, min(expected_size, 8) - 1,
         )
     except Exception as exc:  # noqa: BLE001
         log.error("Integrity check: cannot GET head of %s: %s", storage_key, exc)
         return False
 
-    if expected_magic and not head.startswith(expected_magic[:4]):
+    if expected_magics and not any(
+        head.startswith(magic) for magic in expected_magics
+    ):
         log.error(
-            "Integrity check FAIL: %s magic bytes = %s, expected %s",
-            storage_key, head[:4].hex(), expected_magic[:4].hex(),
+            "Integrity check FAIL: %s magic bytes = %s, expected one of %s",
+            storage_key,
+            head[:4].hex(),
+            [m.hex() for m in expected_magics],
         )
         return False
 
@@ -478,6 +500,74 @@ async def multipart_status(
     )
 
 
+@router.post(
+    "/multipart/{upload_id}/refresh",
+    response_model=MultipartRefreshResponse,
+)
+async def multipart_refresh(
+    upload_id: str,
+    payload: MultipartRefreshRequest,
+    user: User = Depends(get_current_user),
+    db: AsyncSession = Depends(get_db),
+):
+    """Cấp lại presigned URL mới cho các part còn thiếu.
+
+    Presigned URL chỉ sống 1 giờ (`expires_in=3600`), nhưng upload file vài GB
+    trên đường truyền chậm dễ kéo dài vài giờ. Khi MinIO trả 403 SignatureExpired
+    ở giữa chừng, client gọi endpoint này để lấy URL mới cho các part cần làm.
+    """
+    sess = await db.get(UploadSession, upload_id)
+    if not sess:
+        raise HTTPException(status_code=404, detail=f"Upload session {upload_id} not found")
+    if sess.user_id != user.id and not _is_privileged(user):
+        raise HTTPException(status_code=403, detail="You do not have access to this session")
+    if sess.status != "pending":
+        raise HTTPException(
+            status_code=409,
+            detail=f"Session is {sess.status}, cannot refresh part URLs",
+        )
+
+    requested = sorted(set(payload.part_numbers))
+    invalid = [n for n in requested if n < 1 or n > sess.parts_expected]
+    if invalid:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Invalid part numbers {invalid}: session expects "
+                f"1..{sess.parts_expected}"
+            ),
+        )
+
+    chunk_size = _init_session_chunk_size(sess.size)
+    try:
+        parts_info: list[MultipartPartInfo] = []
+        for part_no in requested:
+            if part_no == sess.parts_expected:
+                actual_chunk = sess.size - (sess.parts_expected - 1) * chunk_size
+            else:
+                actual_chunk = chunk_size
+            url = await generate_part_upload_url(
+                settings.minio.bucket,
+                sess.storage_key,
+                sess.s3_upload_id,
+                part_no,
+                expires_in=3600,
+            )
+            parts_info.append(
+                MultipartPartInfo(
+                    part_number=part_no, url=url, chunk_size=actual_chunk,
+                )
+            )
+    except Exception as exc:
+        import logging
+        logging.getLogger(__name__).exception(
+            "MinIO generate_part_upload_url failed (session %s)", upload_id,
+        )
+        raise HTTPException(status_code=502, detail=f"Storage refresh failed: {exc}")
+
+    return MultipartRefreshResponse(upload_id=upload_id, parts=parts_info)
+
+
 @router.post("/multipart/{upload_id}/complete", response_model=MultipartCompleteResponse)
 async def multipart_complete(
     upload_id: str,
@@ -514,9 +604,28 @@ async def multipart_complete(
             ),
         )
 
+    # Đúng số part chưa đủ — phải đủ VÀ khớp đúng dãy 1..parts_expected.
+    # Danh sách thiếu/sai số part sẽ khiến MinIO ghép sai thứ tự (file không mở
+    # được) hoặc từ chối complete, nên validate trước khi gọi storage.
+    part_numbers = sorted(p.PartNumber for p in payload.parts)
+    expected_numbers = list(range(1, sess.parts_expected + 1))
+    if part_numbers != expected_numbers:
+        missing = sorted(set(expected_numbers) - set(part_numbers))
+        unexpected = sorted(set(part_numbers) - set(expected_numbers))
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"Invalid part numbers: missing={missing or None}, "
+                f"unexpected={unexpected or None}, expected 1..{sess.parts_expected}"
+            ),
+        )
+
     doc_type = _get_doc_type(sess.filename)
 
-    parts_for_s3 = [{"PartNumber": p.PartNumber, "ETag": p.ETag} for p in payload.parts]
+    parts_for_s3 = sorted(
+        ({"PartNumber": p.PartNumber, "ETag": p.ETag} for p in payload.parts),
+        key=lambda p: p["PartNumber"],
+    )
 
     try:
         await complete_multipart_upload(
