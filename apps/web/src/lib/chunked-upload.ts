@@ -151,11 +151,7 @@ interface ResumeState {
   parts?: { part_number: number; url: string; chunk_size: number }[];
 }
 
-const RESUME_STORAGE_PREFIX = "defendai:chunked-upload:";
-
-function resumeKeyFor(file: File): string {
-  return `${RESUME_STORAGE_PREFIX}${file.name}:${file.size}:${file.lastModified}`;
-}
+import { resumeKeyFor } from "./upload-resume";
 
 function loadResumeState(file: File): ResumeState | null {
   if (typeof window === "undefined") return null;
@@ -208,20 +204,30 @@ function buildPartsArray(
  * Kiểm tra trạng thái session trên server — dùng để resume sau khi rớt mạng.
  * Trả về null nếu session không còn tồn tại / lỗi (khi đó client sẽ init mới).
  */
-async function callStatus(uploadId: string): Promise<StatusResponse | null> {
+async function callStatus(uploadId: string, signal: AbortSignal): Promise<StatusResponse | null> {
   const token = await apiGetToken();
+  let res: Response;
   try {
-    const res = await fetch(
+    res = await fetch(
       `/api/documents/multipart/status?upload_id=${encodeURIComponent(uploadId)}`,
       {
         method: "GET",
         headers: token ? { Authorization: `Bearer ${token}` } : {},
+        signal,
       },
     );
-    if (!res.ok) return null;
+  } catch (error) {
+    if (signal.aborted) throw error;
+    throw new Error("Không kiểm tra được phiên tải lên. Hãy thử lại khi có mạng; các phần đã tải vẫn được giữ.");
+  }
+  if (res.status === 404 || res.status === 410) return null;
+  if (!res.ok) {
+    throw new Error(`Không kiểm tra được phiên tải lên (HTTP ${res.status}). Các phần đã tải vẫn được giữ.`);
+  }
+  try {
     return (await res.json()) as StatusResponse;
   } catch {
-    return null;
+    throw new Error("Phản hồi phiên tải lên không hợp lệ. Các phần đã tải vẫn được giữ.");
   }
 }
 
@@ -836,7 +842,7 @@ export class ChunkedUploader {
    * đã upload (ETag từ MinIO) và dựng lại mảng parts → trả về true (đã resume).
    * Trả về false nếu cần init mới.
    */
-  private async tryResume(file: File, _signal: AbortSignal): Promise<boolean> {
+  private async tryResume(file: File, signal: AbortSignal): Promise<boolean> {
     const saved = loadResumeState(file);
     if (!saved?.uploadId) return false;
 
@@ -848,18 +854,24 @@ export class ChunkedUploader {
       return false;
     }
 
-    const status = await callStatus(saved.uploadId);
-    if (!status || status.status !== "pending") {
-      clearResumeState(file);
+    const status = await callStatus(saved.uploadId, signal);
+    if (!status) {
+      clearResumeState(file); // Server xác nhận 404/410: phiên không còn tồn tại.
       return false;
+    }
+    if (status.status !== "pending") {
+      if (status.status === "completed" || status.status === "aborted" || status.status === "failed") {
+        clearResumeState(file);
+        return false;
+      }
+      throw new Error(`Phiên tải lên đang ở trạng thái ${status.status}. Các phần đã tải vẫn được giữ.`);
     }
     // Session phải khớp đúng kích thước file + số part đã lưu.
     if (
       status.parts_expected !== saved.partsExpected ||
       saved.chunkSize <= 0
     ) {
-      clearResumeState(file);
-      return false;
+      throw new Error("Phiên tải lên không khớp metadata tệp. Không tạo phiên mới; các phần đã tải vẫn được giữ.");
     }
 
     // Với file lớn (>4.5MB), session resume BẮT BUỘC phải có danh sách presigned URLs
@@ -874,8 +886,7 @@ export class ChunkedUploader {
         saved.partsExpected,
       );
     } else {
-      clearResumeState(file);
-      return false;
+      throw new Error("Thiếu URL tải lên của phiên cũ. Không tạo phiên mới; các phần đã tải vẫn được giữ.");
     }
 
     this.uploadId = saved.uploadId;

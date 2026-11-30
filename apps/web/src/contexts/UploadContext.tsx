@@ -1,7 +1,8 @@
 "use client";
 
-import React, { createContext, useContext, useState, useCallback, useRef } from "react";
+import React, { createContext, useContext, useState, useCallback, useEffect, useRef } from "react";
 import { UploadModal } from "@/components/features/assessment/UploadModal";
+import { savedUploadCandidates, type PendingUpload } from "@/lib/upload-resume";
 import { toast } from "sonner";
 
 export type UploadStatus = "idle" | "uploading" | "success" | "error";
@@ -20,6 +21,10 @@ export type ActiveUpload = {
 
 type UploadContextType = {
   uploads: ActiveUpload[];
+  pendingUploads: PendingUpload[];
+  refreshPendingUploads: () => Promise<void>;
+  resumeTarget: PendingUpload | null;
+  resumeUpload: (upload: PendingUpload) => void;
   showUploadModal: boolean;
   openUploadModal: () => void;
   closeUploadModal: () => void;
@@ -44,10 +49,62 @@ const UploadContext = createContext<UploadContextType | null>(null);
 
 export function UploadProvider({ children }: { children: React.ReactNode }) {
   const [uploads, setUploads] = useState<ActiveUpload[]>([]);
+  const [pendingUploads, setPendingUploads] = useState<PendingUpload[]>([]);
+  const [resumeTarget, setResumeTarget] = useState<PendingUpload | null>(null);
   const [showUploadModal, setShowUploadModal] = useState(false);
   const successListenersRef = useRef<Set<() => void>>(new Set());
   const abortHandlersRef = useRef<Map<string, () => Promise<void> | void>>(new Map());
   const cancelledIdsRef = useRef<Set<string>>(new Set());
+
+  const refreshPendingUploads = useCallback(async () => {
+    const token = localStorage.getItem("access_token");
+    if (!token) {
+      setPendingUploads([]);
+      return;
+    }
+    const candidates = savedUploadCandidates(localStorage);
+    const pending = await Promise.all(candidates.map(async (candidate) => {
+      try {
+        const response = await fetch(
+          `/api/documents/multipart/status?upload_id=${encodeURIComponent(candidate.uploadId)}`,
+          { headers: { Authorization: `Bearer ${token}` } },
+        );
+        if (response.status === 403 || response.status === 404 || response.status === 410) return null;
+        if (!response.ok) return candidate;
+        const status = await response.json();
+        if (status.status !== "pending" || status.parts_expected !== candidate.partsExpected) return null;
+        return { ...candidate, uploadedParts: status.uploaded_parts?.length ?? 0 };
+      } catch {
+        // Mạng tạm lỗi: giữ mục "chưa hoàn tất" để người dùng không mất cách tiếp tục.
+        return candidate;
+      }
+    }));
+    const verified = pending.filter((item): item is PendingUpload => item !== null);
+    setPendingUploads(verified);
+    setUploads((prev) => {
+      const restored = verified.filter((item) => !prev.some((upload) => upload.id === item.id))
+        .map((item): ActiveUpload => ({
+          id: item.id,
+          filename: item.filename,
+          progress: item.uploadedParts === null ? 0 : Math.round(item.uploadedParts / item.partsExpected * 100),
+          loaded: item.uploadedParts === null ? 0 : Math.min(item.size, item.uploadedParts * Math.ceil(item.size / item.partsExpected)),
+          total: item.size,
+          speed: 0,
+          eta: null,
+          status: "error",
+          error: localStorage.getItem(`defendai:upload-error:${item.id}`)
+            || "Tải lên chưa hoàn tất. Chọn lại đúng tệp để tiếp tục.",
+        }));
+      return [...prev, ...restored];
+    });
+  }, []);
+
+  useEffect(() => { void refreshPendingUploads(); }, [refreshPendingUploads]);
+
+  const resumeUpload = useCallback((upload: PendingUpload) => {
+    setResumeTarget(upload);
+    setShowUploadModal(true);
+  }, []);
 
   const registerAbortHandler = useCallback((id: string, abortFn: () => Promise<void> | void) => {
     cancelledIdsRef.current.delete(id);
@@ -72,6 +129,7 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const openUploadModal = useCallback(() => {
+    setResumeTarget(null);
     setShowUploadModal(true);
   }, []);
 
@@ -104,6 +162,14 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
         return;
       }
 
+      if (state.status === "success") {
+        localStorage.removeItem(`defendai:upload-error:${id}`);
+        setPendingUploads((prev) => prev.filter((item) => item.id !== id));
+        setResumeTarget((prev) => prev?.id === id ? null : prev);
+      } else if (state.status === "error" && state.file?.size && state.file.size >= 4 * 1024 * 1024) {
+        localStorage.setItem(`defendai:upload-error:${id}`, state.error || "Tải lên chưa hoàn tất");
+        void refreshPendingUploads();
+      }
       setUploads((prev) => {
         const itemStatus: UploadStatus = state.status === "idle" ? "uploading" : state.status;
         const nextItem: ActiveUpload = {
@@ -132,7 +198,7 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
         return nextList;
       });
     },
-    [notifyUploadSuccess],
+    [notifyUploadSuccess, refreshPendingUploads],
   );
 
   const dismissUpload = useCallback((id: string) => {
@@ -145,6 +211,9 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
       return;
     }
     cancelledIdsRef.current.add(id);
+    localStorage.removeItem(`defendai:upload-error:${id}`);
+    setPendingUploads((prev) => prev.filter((item) => item.id !== id));
+    setResumeTarget((prev) => prev?.id === id ? null : prev);
 
     // 2. Cập nhật UI ngay lập tức (0ms latency, không chờ mạng)
     setUploads((prev) => prev.filter((u) => u.id !== id));
@@ -166,14 +235,19 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
 
   const retryUpload = useCallback((id: string) => {
     cancelledIdsRef.current.delete(id);
-    setUploads((prev) => prev.filter((u) => u.id !== id));
+    const pending = pendingUploads.find((item) => item.id === id);
+    if (pending) setResumeTarget(pending);
     setShowUploadModal(true);
-  }, []);
+  }, [pendingUploads]);
 
   return (
     <UploadContext.Provider
       value={{
         uploads,
+        pendingUploads,
+        refreshPendingUploads,
+        resumeTarget,
+        resumeUpload,
         showUploadModal,
         openUploadModal,
         closeUploadModal,
@@ -190,6 +264,7 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
       {/* Global Upload Modal */}
       <UploadModal
         open={showUploadModal}
+        pendingUpload={resumeTarget}
         onClose={closeUploadModal}
         onMinimize={minimizeUploadModal}
         onProgress={handleUploadProgress}
@@ -201,6 +276,10 @@ export function UploadProvider({ children }: { children: React.ReactNode }) {
 
 const FALLBACK_UPLOAD_CONTEXT: UploadContextType = {
   uploads: [],
+  pendingUploads: [],
+  refreshPendingUploads: async () => {},
+  resumeTarget: null,
+  resumeUpload: () => {},
   showUploadModal: false,
   openUploadModal: () => {},
   closeUploadModal: () => {},
