@@ -3,7 +3,7 @@
 import React from "react";
 import Link from "next/link";
 
-type UploadStatus = "uploading" | "success" | "error";
+type UploadStatus = "idle" | "uploading" | "success" | "error";
 
 type ActiveUpload = {
   id: string;

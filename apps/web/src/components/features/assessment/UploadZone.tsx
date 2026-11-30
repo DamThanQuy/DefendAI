@@ -4,12 +4,14 @@ import React, { useRef, useState } from "react";
 import Link from "next/link";
 import { MAX_FILE_SIZE } from "@/lib/constants";
 import { ChunkedUploader } from "@/lib/chunked-upload";
+import { matchesPendingFile, type PendingUpload } from "@/lib/upload-resume";
 
 // File nhỏ dùng FormData upload truyền thống (nhanh, ít overhead).
 // File >= ngưỡng này chuyển sang chunked (S3 Multipart) để bypass giới hạn 1MB của Next.js BFF.
 const CHUNKED_THRESHOLD = 4 * 1024 * 1024; // 4 MB
 
 type Props = {
+  pendingUpload?: PendingUpload | null;
   onFileSelected?: (file: File) => void;
   onDone?: () => void;
   onProgress?: (state: {
@@ -30,6 +32,7 @@ type Props = {
 };
 
 export function UploadZone({
+  pendingUpload,
   onFileSelected,
   onDone,
   onProgress,
@@ -150,6 +153,10 @@ export function UploadZone({
   const selectFile = (f: File): boolean => {
     setError("");
     setIsQuotaError(false);
+    if (pendingUpload && !matchesPendingFile(f, pendingUpload)) {
+      setError(`Hãy chọn lại đúng tệp ${pendingUpload.filename} (cùng kích thước và ngày sửa đổi) để tiếp tục phiên cũ. Tệp vừa chọn không khớp; chưa bắt đầu tải mới.`);
+      return false;
+    }
     if (f.size > MAX_FILE_SIZE) {
       setError(`Tệp vượt quá ${MAX_FILE_SIZE / (1024 * 1024 * 1024)}GB. Vui lòng chọn tệp nhỏ hơn.`);
       return false;

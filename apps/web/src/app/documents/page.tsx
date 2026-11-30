@@ -10,6 +10,7 @@ import { useAuth } from "@/hooks/useAuth";
 import { usePlanAccess } from "@/hooks/usePlanAccess";
 import { ConfirmModal } from "@/components/ui/ConfirmModal";
 import { DocumentDetailSidebar } from "@/components/features/assessment/DocumentDetailSidebar";
+import { ActiveUploadCard } from "@/components/features/assessment/ActiveUploadCard";
 
 interface DocumentItem {
   id: number;
@@ -59,7 +60,7 @@ export default function DocumentsPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [browseDoc, setBrowseDoc] = useState<DocumentItem | null>(null);
-  const { openUploadModal, subscribeUploadSuccess } = useUpload();
+  const { uploads, pendingUploads, refreshPendingUploads, resumeUpload, dismissUpload, cancelUpload, retryUpload, openUploadModal, subscribeUploadSuccess } = useUpload();
   const { access, refresh: refreshPlanAccess } = usePlanAccess();
   const [showQuotaModal, setShowQuotaModal] = useState(false);
 
@@ -92,13 +93,14 @@ export default function DocumentsPage() {
 
   useEffect(() => {
     fetchDocs();
+    void refreshPendingUploads();
     const unsubscribe = subscribeUploadSuccess(() => {
       fetchDocs();
       void refreshPlanAccess();
     });
     return unsubscribe;
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [subscribeUploadSuccess, refreshPlanAccess]);
+  }, [subscribeUploadSuccess, refreshPlanAccess, refreshPendingUploads]);
 
   // Tách fetch thành hàm để có thể gọi lại khi đóng modal upload (cập nhật list tài liệu mới)
   const fetchDocs = async () => {
@@ -325,6 +327,29 @@ export default function DocumentsPage() {
           </div>
         </div>
 
+        {pendingUploads.length > 0 && (
+          <section aria-label="Phiên tải lên chưa hoàn tất" className="mb-6 space-y-3">
+            {pendingUploads.map((pending) => (
+              <div key={pending.id} className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-xl border border-amber-500/30 bg-amber-500/5 px-4 py-3">
+                <div className="min-w-0">
+                  <p className="text-sm font-semibold text-foreground truncate">{pending.filename} — chưa hoàn tất</p>
+                  <p className="text-xs text-muted-foreground mt-1">
+                    {pending.uploadedParts === null
+                      ? "Chưa kiểm tra được số phần đã nhận. Chọn lại đúng tệp để kiểm tra và tiếp tục."
+                      : `Máy chủ đã nhận ${pending.uploadedParts}/${pending.partsExpected} phần. Chọn lại đúng tệp để tiếp tục, không tải lại các phần đã có.`}
+                  </p>
+                  {uploads.find((item) => item.id === pending.id)?.error && (
+                    <p className="text-xs text-amber-300 mt-1" role="alert">{uploads.find((item) => item.id === pending.id)?.error}</p>
+                  )}
+                </div>
+                <button type="button" onClick={() => resumeUpload(pending)} className="shrink-0 rounded-lg bg-primary px-4 py-2 text-sm font-semibold text-primary-foreground hover:bg-primary/90 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary">
+                  Tiếp tục tải lên
+                </button>
+              </div>
+            ))}
+          </section>
+        )}
+
         {loading && (
           <div className="text-center py-20">
             <div className="w-8 h-8 border-2 border-primary border-t-transparent rounded-full animate-spin mx-auto mb-4" />
@@ -449,6 +474,13 @@ export default function DocumentsPage() {
           </div>
         )}
       </div>
+
+      <ActiveUploadCard
+        uploads={uploads.filter((upload) => !pendingUploads.some((pending) => pending.id === upload.id))}
+        onDismiss={dismissUpload}
+        onCancel={cancelUpload}
+        onRetry={retryUpload}
+      />
 
       {/* Document detail sidebar */}
       <DocumentDetailSidebar

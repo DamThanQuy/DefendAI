@@ -4,9 +4,11 @@ import React from "react";
 import { X } from "lucide-react";
 import { AnimatePresence, motion } from "framer-motion";
 import { UploadZone } from "@/components/features/assessment/UploadZone";
+import type { PendingUpload } from "@/lib/upload-resume";
 
 type Props = {
   open: boolean;
+  pendingUpload?: PendingUpload | null;
   onClose: () => void;
   onMinimize?: () => void;
   onProgress?: (state: {
@@ -22,7 +24,7 @@ type Props = {
   onRegisterAbort?: (id: string, abortFn: () => Promise<void> | void) => void;
 };
 
-export function UploadModal({ open, onClose, onMinimize, onProgress, onRegisterAbort }: Props) {
+export function UploadModal({ open, pendingUpload, onClose, onMinimize, onProgress, onRegisterAbort }: Props) {
   return (
     <AnimatePresence>
       {open && (
@@ -50,7 +52,7 @@ export function UploadModal({ open, onClose, onMinimize, onProgress, onRegisterA
                 <X className="w-5 h-5" />
               </button>
             </div>
-            <UploadZone onDone={onClose} onProgress={onProgress} onRegisterAbort={onRegisterAbort} />
+            <UploadZone pendingUpload={pendingUpload} onDone={onClose} onProgress={onProgress} onRegisterAbort={onRegisterAbort} />
           </motion.div>
         </motion.div>
       )}
