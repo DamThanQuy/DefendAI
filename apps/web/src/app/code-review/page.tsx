@@ -8,6 +8,7 @@ import { usePlanAccess } from "@/hooks/usePlanAccess";
 import { PlanLock } from "@/components/membership/PlanLock";
 import { CodePreview } from "@/components/features/code-review/CodePreview";
 import { FileTree } from "@/components/features/assessment/FileTree";
+import { ChunkedUploader } from "@/lib/chunked-upload";
 import type { CodeIssue } from "@/types";
 import { Maximize2, Minimize2 } from "lucide-react";
 
@@ -49,6 +50,7 @@ export default function CodeReviewPage() {
   const [selectedDoc, setSelectedDoc] = useState<UploadedDoc | null>(null);
   const [showDocPicker, setShowDocPicker] = useState(false);
   const [status, setStatus] = useState<ScanStatus>("idle");
+  const [uploadProgress, setUploadProgress] = useState(0);
   const [errorMsg, setErrorMsg] = useState("");
   const [result, setResult] = useState<ScanResult | null>(null);
   const [members, setMembers] = useState<{ path: string; size: number; is_dir: boolean }[]>([]);
@@ -131,8 +133,12 @@ export default function CodeReviewPage() {
 
   // Upload mới + scan (hoặc scan lại tài liệu đã upload)
   const startScan = async () => {
-    if (!file && !selectedDoc) return;
-    setStatus(selectedDoc ? "scanning" : "uploading");
+    const fileToScan = file;
+    const documentToScan = selectedDoc;
+    if (!fileToScan && !documentToScan) return;
+
+    setStatus(documentToScan ? "scanning" : "uploading");
+    setUploadProgress(0);
     setErrorMsg("");
     setResult(null);
     setMembers([]);
@@ -140,39 +146,58 @@ export default function CodeReviewPage() {
     setSelectedFile(null);
     setFileContent(null);
 
-    let res: Response;
     try {
-      if (selectedDoc) {
-        // Mode 2: scan lại tài liệu đã upload
-        const _token = getToken();
-        res = await fetch("/api/code/scan", {
-          method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            ...(_token ? { Authorization: `Bearer ${_token}` } : {}),
+      const _token = getToken();
+      let documentId = documentToScan?.id;
+
+      if (!documentId && fileToScan) {
+        const uploader = new ChunkedUploader(fileToScan, {
+          onProgress: (uploaded, total) => {
+            setUploadProgress(
+              total > 0 ? Math.min(100, Math.round((uploaded / total) * 100)) : 0,
+            );
           },
-          body: JSON.stringify({ document_id: selectedDoc.id }),
         });
-      } else {
-        // Mode 1: upload file mới
-        const fd = new FormData();
-        fd.append("file", file as File);
-        const _token = getToken();
-        res = await fetch("/api/code/scan", {
-          method: "POST",
-          headers: _token ? { Authorization: `Bearer ${_token}` } : {},
-          body: fd,
-        });
+        const uploaded = await uploader.start();
+        documentId = uploaded.document_id;
+        setUploadProgress(100);
+        setStatus("scanning");
       }
-      const data = await res.json();
+
+      if (!documentId) {
+        throw new Error("Không xác định được tài liệu cần phân tích.");
+      }
+
+      const res = await fetch("/api/code/scan", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          ...(_token ? { Authorization: `Bearer ${_token}` } : {}),
+        },
+        body: JSON.stringify({ document_id: documentId }),
+      });
+
+      const responseText = await res.text();
+      let data: any;
+      try {
+        data = responseText ? JSON.parse(responseText) : {};
+      } catch {
+        const responseSnippet = responseText.trim().replace(/\s+/g, " ").slice(0, 300);
+        data = {
+          error: res.status === 413
+            ? "Yêu cầu vượt quá giới hạn kích thước của máy chủ. Hãy thử chọn lại file đã tải lên."
+            : responseSnippet || `Máy chủ trả về phản hồi không hợp lệ (HTTP ${res.status}).`,
+        };
+      }
+
       if (data.success) {
         applyResult(data);
-      } else if (data.error) {
+      } else if (res.status === 422 && data.error) {
         setStatus("rejected");
         setErrorMsg(data.error);
       } else {
         setStatus("error");
-        setErrorMsg(data.error || "Không thể phân tích file");
+        setErrorMsg(data.error || data.detail || "Không thể phân tích file");
       }
     } catch (e: any) {
       setStatus("error");
@@ -473,6 +498,7 @@ export default function CodeReviewPage() {
                 if (e.target.files?.[0]) {
                   setFile(e.target.files[0]);
                   setSelectedDoc(null);
+                  setUploadProgress(0);
                 }
               }}
             />
@@ -611,8 +637,27 @@ export default function CodeReviewPage() {
           <div className="bg-card rounded-2xl p-12 text-center">
             <div className="w-10 h-10 border-[3px] border-border border-t-primary rounded-full animate-spin mx-auto mb-4" />
             <p className="text-muted-foreground font-medium">
-              {status === "uploading" ? "Đang tải file lên..." : "Đang phân tích mã nguồn..."}
+              {status === "uploading"
+                ? `Đang tải file lên... ${uploadProgress}%`
+                : "Đang phân tích mã nguồn..."}
             </p>
+            {status === "uploading" && (
+              <div className="mt-4 max-w-md mx-auto">
+                <div
+                  role="progressbar"
+                  aria-label="Tiến độ tải file lên"
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={uploadProgress}
+                  className="w-full bg-muted rounded-full h-2 overflow-hidden"
+                >
+                  <div
+                    className="bg-primary h-2 rounded-full transition-[width] duration-200"
+                    style={{ width: `${uploadProgress}%` }}
+                  />
+                </div>
+              </div>
+            )}
             {status === "scanning" && moduleProgress.total > 0 && (
               <div className="mt-4 max-w-md mx-auto">
                 <div className="w-full bg-muted rounded-full h-2 overflow-hidden">

@@ -109,40 +109,21 @@ export async function POST(request: Request) {
   try {
     const authHeader = request.headers.get('authorization') || '';
 
-    // Mode 1: JSON { document_id } → scan lại tài liệu đã upload
     const contentType = request.headers.get('content-type') || '';
-    if (contentType.includes('application/json')) {
-      const body = await request.json();
-      if (!body?.document_id) {
-        return NextResponse.json({ error: 'document_id is required' }, { status: 400 });
-      }
-      return scanDocument(body.document_id, authHeader);
+    if (!contentType.includes('application/json')) {
+      return NextResponse.json(
+        { error: 'Upload file trước rồi gửi document_id để quét.' },
+        { status: 415 },
+      );
     }
 
-    // Mode 2: multipart file → upload mới rồi scan
-    const formData = await request.formData();
-    const file = formData.get('file');
-    if (!file) {
-      return NextResponse.json({ error: 'Source code zip is required' }, { status: 400 });
+    const body = await request.json();
+    const documentId = Number(body?.document_id);
+    if (!Number.isInteger(documentId) || documentId < 1) {
+      return NextResponse.json({ error: 'document_id is required' }, { status: 400 });
     }
 
-    const uploadFormData = new FormData();
-    uploadFormData.append('file', file);
-    const uploadHeaders: Record<string, string> = { ...ngrokHeaders() };
-    if (authHeader) uploadHeaders['Authorization'] = authHeader;
-
-    const uploadRes = await fetch(`${backendUrl}/api/documents/upload`, {
-      method: 'POST',
-      headers: uploadHeaders,
-      body: uploadFormData,
-    });
-    if (!uploadRes.ok) {
-      const err = await uploadRes.json();
-      return NextResponse.json({ error: 'Upload zip failed', details: err }, { status: uploadRes.status });
-    }
-
-    const docData = await uploadRes.json();
-    return scanDocument(docData.id, authHeader);
+    return scanDocument(documentId, authHeader);
   } catch (error: any) {
     console.error('Scan proxy error:', error);
     return NextResponse.json({ error: 'Scan proxy failed', message: error.message }, { status: 500 });
