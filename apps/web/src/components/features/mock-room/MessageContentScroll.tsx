@@ -8,7 +8,7 @@ export interface MessageSection {
   title: string;
   shortTitle: string;
   level: number;
-  type: "heading" | "bullet" | "paragraph";
+  type: "heading" | "bullet" | "paragraph" | "question";
 }
 
 /**
@@ -32,7 +32,7 @@ export function generateSectionSlug(text: string): string {
  */
 export function extractMessageSections(
   content: string,
-  messageId: string | number
+  messageId: string | number,
 ): MessageSection[] {
   if (!content) return [];
 
@@ -50,7 +50,7 @@ export function extractMessageSections(
   const addSection = (
     rawText: string,
     level: number,
-    type: "heading" | "bullet" | "paragraph"
+    type: "heading" | "bullet" | "paragraph",
   ) => {
     // Loại bỏ markdown format (*, _, `, ~, #)
     const title = rawText
@@ -104,14 +104,16 @@ export function extractMessageSections(
         addSection(
           boldLeadMatch[1] + (boldLeadMatch[2] ? ": " + boldLeadMatch[2] : ""),
           2,
-          "paragraph"
+          "paragraph",
         );
       }
     }
 
     // 3. Nếu vẫn chưa đủ sections và nội dung dài (> 300 ký tự), chia theo đoạn văn
     if (sections.length < 2 && cleaned.length > 300) {
-      const paras = cleaned.split(/\n\s*\n/).filter((p) => p.trim().length > 30);
+      const paras = cleaned
+        .split(/\n\s*\n/)
+        .filter((p) => p.trim().length > 30);
       for (const p of paras) {
         const firstLine = p.trim().split("\n")[0].slice(0, 60);
         addSection(firstLine, 3, "paragraph");
@@ -127,6 +129,9 @@ interface MessageContentScrollProps {
   messageId: string | number;
   sections?: MessageSection[];
   scrollContainerRef?: React.RefObject<HTMLElement | null>;
+  tocLabel?: string;
+  allowSingleSection?: boolean;
+  showScrubber?: boolean;
   turnPrompt?: string;
   onScrollToPrompt?: () => void;
 }
@@ -136,6 +141,9 @@ export function MessageContentScroll({
   messageId,
   sections: propSections,
   scrollContainerRef,
+  tocLabel = "Mục lục phản hồi",
+  allowSingleSection = false,
+  showScrubber = true,
   turnPrompt,
   onScrollToPrompt,
 }: MessageContentScrollProps) {
@@ -144,20 +152,26 @@ export function MessageContentScroll({
   }, [content, messageId, propSections]);
 
   const [activeId, setActiveId] = useState<string>("");
-  const [hoveredSection, setHoveredSection] = useState<MessageSection | null>(null);
+  const [hoveredSection, setHoveredSection] = useState<MessageSection | null>(
+    null,
+  );
   const [showTocPopover, setShowTocPopover] = useState(false);
   const popoverRef = useRef<HTMLDivElement>(null);
 
   // Đóng popover khi click ra ngoài
   useEffect(() => {
     function handleClickOutside(e: MouseEvent) {
-      if (popoverRef.current && !popoverRef.current.contains(e.target as Node)) {
+      if (
+        popoverRef.current &&
+        !popoverRef.current.contains(e.target as Node)
+      ) {
         setShowTocPopover(false);
       }
     }
     if (showTocPopover) {
       document.addEventListener("mousedown", handleClickOutside);
-      return () => document.removeEventListener("mousedown", handleClickOutside);
+      return () =>
+        document.removeEventListener("mousedown", handleClickOutside);
     }
   }, [showTocPopover]);
 
@@ -200,38 +214,35 @@ export function MessageContentScroll({
   }, [sections, scrollContainerRef]);
 
   // Hàm cuộn mượt tới section
-  const scrollToSection = useCallback(
-    (sectionId: string) => {
-      const el = document.getElementById(sectionId);
-      if (!el) return;
+  const scrollToSection = useCallback((sectionId: string) => {
+    const el = document.getElementById(sectionId);
+    if (!el) return;
 
-      el.scrollIntoView({ behavior: "smooth", block: "start" });
-      setActiveId(sectionId);
-      setShowTocPopover(false);
+    el.scrollIntoView({ behavior: "smooth", block: "start" });
+    setActiveId(sectionId);
+    setShowTocPopover(false);
 
-      // Hiệu ứng highlight nhẹ xung quanh mục vừa chọn
-      el.classList.add(
+    // Hiệu ứng highlight nhẹ xung quanh mục vừa chọn
+    el.classList.add(
+      "ring-2",
+      "ring-primary/60",
+      "bg-primary/5",
+      "rounded-lg",
+      "transition-all",
+      "duration-700",
+    );
+    setTimeout(() => {
+      el.classList.remove(
         "ring-2",
         "ring-primary/60",
         "bg-primary/5",
         "rounded-lg",
-        "transition-all",
-        "duration-700"
       );
-      setTimeout(() => {
-        el.classList.remove(
-          "ring-2",
-          "ring-primary/60",
-          "bg-primary/5",
-          "rounded-lg"
-        );
-      }, 1400);
-    },
-    []
-  );
+    }, 1400);
+  }, []);
 
-  // Nếu nội dung quá ngắn hoặc ít hơn 2 mục, không cần hiện thanh scrubber
-  if (sections.length < 2) {
+  // Mock Room chỉ cần scrubber khi có nhiều section; workspace có thể hiện một câu hỏi.
+  if (sections.length < 2 && !allowSingleSection) {
     return null;
   }
 
@@ -241,7 +252,7 @@ export function MessageContentScroll({
       <div className="relative mb-2">
         <button
           onClick={() => setShowTocPopover((prev) => !prev)}
-          title={`Xem mục lục phản hồi (${sections.length} mục)`}
+          title={`Xem ${tocLabel.toLowerCase()} (${sections.length} mục)`}
           className={`flex items-center gap-1 px-1.5 py-1 rounded-md text-[10px] font-semibold transition-all ${
             showTocPopover
               ? "bg-primary text-primary-foreground shadow-sm"
@@ -261,7 +272,7 @@ export function MessageContentScroll({
             <div className="flex items-center justify-between pb-1.5 mb-1.5 border-b border-border/60 px-2 text-[11px] font-bold text-foreground">
               <span className="flex items-center gap-1.5">
                 <AlignLeft className="w-3.5 h-3.5 text-primary" />
-                Mục lục phản hồi ({sections.length})
+                {tocLabel} ({sections.length})
               </span>
               <span className="text-[10px] font-normal text-muted-foreground">
                 Click để chuyển tới
@@ -299,53 +310,55 @@ export function MessageContentScroll({
         )}
       </div>
 
-      {/* Dãy vạch khía Scrubber (Ticks) — Mô phỏng đúng thiết kế trong hình ảnh */}
-      <div className="flex flex-col items-center gap-1 py-1 relative">
-        {/* Đường ray mờ dọc */}
-        <div className="absolute top-0 bottom-0 left-1/2 -translate-x-1/2 w-[1px] bg-border/40 -z-10" />
+      {/* Dãy vạch khía Scrubber dành cho các mục trong phản hồi */}
+      {showScrubber && (
+        <div className="flex flex-col items-center gap-1 py-1 relative">
+          {/* Đường ray mờ dọc */}
+          <div className="absolute top-0 bottom-0 left-1/2 -translate-x-1/2 w-[1px] bg-border/40 -z-10" />
 
-        {sections.map((sec, idx) => {
-          const isActive = activeId === sec.id;
-          const isMajor = sec.level <= 2;
+          {sections.map((sec, idx) => {
+            const isActive = activeId === sec.id;
+            const isMajor = sec.level <= 2;
 
-          // Độ rộng của từng vạch khía
-          let tickWidthClass = "w-3"; // ~12px
-          if (isMajor) tickWidthClass = "w-4"; // ~16px
-          if (isActive) tickWidthClass = "w-5"; // ~20px khi active
+            // Độ rộng của từng vạch khía
+            let tickWidthClass = "w-3"; // ~12px
+            if (isMajor) tickWidthClass = "w-4"; // ~16px
+            if (isActive) tickWidthClass = "w-5"; // ~20px khi active
 
-          return (
-            <div
-              key={sec.id}
-              className="relative py-1 px-1 flex items-center justify-center cursor-pointer group/tick"
-              onClick={() => scrollToSection(sec.id)}
-              onMouseEnter={() => setHoveredSection(sec)}
-              onMouseLeave={() => setHoveredSection(null)}
-            >
-              {/* Vạch khía ngang (Dash / Notch) */}
+            return (
               <div
-                className={`transition-all duration-200 rounded-full ${tickWidthClass} ${
-                  isActive
-                    ? "h-[3px] bg-primary shadow-[0_0_8px_hsl(var(--primary)/0.8)]"
-                    : isMajor
-                    ? "h-[2px] bg-muted-foreground/50 group-hover/tick:bg-primary/80 group-hover/tick:w-5"
-                    : "h-[1.5px] bg-muted-foreground/30 group-hover/tick:bg-primary/70 group-hover/tick:w-4"
-                }`}
-              />
+                key={sec.id}
+                className="relative py-1 px-1 flex items-center justify-center cursor-pointer group/tick"
+                onClick={() => scrollToSection(sec.id)}
+                onMouseEnter={() => setHoveredSection(sec)}
+                onMouseLeave={() => setHoveredSection(null)}
+              >
+                {/* Vạch khía ngang (Dash / Notch) */}
+                <div
+                  className={`transition-all duration-200 rounded-full ${tickWidthClass} ${
+                    isActive
+                      ? "h-[3px] bg-primary shadow-[0_0_8px_hsl(var(--primary)/0.8)]"
+                      : isMajor
+                        ? "h-[2px] bg-muted-foreground/50 group-hover/tick:bg-primary/80 group-hover/tick:w-5"
+                        : "h-[1.5px] bg-muted-foreground/30 group-hover/tick:bg-primary/70 group-hover/tick:w-4"
+                  }`}
+                />
 
-              {/* Tooltip hiển thị tiêu đề khi hover vào vạch */}
-              {hoveredSection?.id === sec.id && !showTocPopover && (
-                <div className="absolute left-full top-1/2 -translate-y-1/2 ml-2.5 z-40 whitespace-nowrap px-2.5 py-1.5 rounded-lg bg-popover/95 backdrop-blur-sm border border-border text-popover-foreground text-[11px] font-medium shadow-lg flex items-center gap-1.5 pointer-events-none animate-in fade-in zoom-in-95 duration-100">
-                  <span className="w-1.5 h-1.5 rounded-full bg-primary shrink-0" />
-                  <span className="font-mono text-[10px] text-muted-foreground">
-                    #{idx + 1}
-                  </span>
-                  <span className="max-w-[200px] truncate">{sec.title}</span>
-                </div>
-              )}
-            </div>
-          );
-        })}
-      </div>
+                {/* Tooltip hiển thị tiêu đề khi hover vào vạch */}
+                {hoveredSection?.id === sec.id && !showTocPopover && (
+                  <div className="absolute left-full top-1/2 -translate-y-1/2 ml-2.5 z-40 whitespace-nowrap px-2.5 py-1.5 rounded-lg bg-popover/95 backdrop-blur-sm border border-border text-popover-foreground text-[11px] font-medium shadow-lg flex items-center gap-1.5 pointer-events-none animate-in fade-in zoom-in-95 duration-100">
+                    <span className="w-1.5 h-1.5 rounded-full bg-primary shrink-0" />
+                    <span className="font-mono text-[10px] text-muted-foreground">
+                      #{idx + 1}
+                    </span>
+                    <span className="max-w-[200px] truncate">{sec.title}</span>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      )}
 
       {/* Nút nhảy nhanh lên đầu câu hỏi của user (nếu có) */}
       {onScrollToPrompt && (
