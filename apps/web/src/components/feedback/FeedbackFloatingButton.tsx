@@ -9,7 +9,8 @@ import { api } from "@/lib/api";
 
 export function FeedbackFloatingButton() {
   const pathname = usePathname();
-  const { isAuthed, user, loading } = useAuth();
+  const { isAuthed, user, loading, hasRole } = useAuth();
+  const isStudent = hasRole("student");
   const userId = user?.id == null ? null : String(user.id);
   const [modalUserId, setModalUserId] = useState<string | null>(null);
   const [hasSubmitted, setHasSubmitted] = useState<boolean | null>(null);
@@ -70,7 +71,7 @@ export function FeedbackFloatingButton() {
   }, [isAuthed, user, userId]);
 
   // Chỉ hiển thị cho user đã đăng nhập
-  if (loading || !isAuthed || userId === null) {
+  if (loading || !isAuthed || !isStudent || userId === null) {
     return null;
   }
 
