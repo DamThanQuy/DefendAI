@@ -33,6 +33,7 @@ import {
 
 type Message = {
   id?: number;
+  client_message_id?: string;
   sender_name: string;
   sender_role: string;
   content: string;
@@ -493,15 +494,33 @@ function MockRoomPageContent() {
         }
         case "chat": {
           // Tin nhắn / speech-to-text từ peer (hoặc echo từ chính mình).
-          // Đã được server lưu DB → chỉ cần hiển thị. Tránh trùng với optimistic
-          // update (cùng content + cùng sender_role + chưa có id).
+          // Dùng ID client để ghép echo server vào tin optimistic chính xác;
+          // nội dung giống nhau vẫn có thể là hai tin nhắn khác nhau.
           setMessages(prev => {
-            const exists = prev.some(
-              (m) => m.content === data.content && m.sender_role === data.sender_role && (m.id !== undefined || m.sender_name === data.sender_name)
-            );
-            if (exists) return prev;
+            const clientMessageId = typeof data.client_message_id === "string"
+              ? data.client_message_id
+              : undefined;
+            if (clientMessageId) {
+              const existingIndex = prev.findIndex(
+                (message) => message.client_message_id === clientMessageId,
+              );
+              if (existingIndex >= 0) {
+                return prev.map((message, index) => index === existingIndex
+                  ? {
+                      ...message,
+                      id: data.id ?? message.id,
+                      // Giữ nhãn "Bạn" cho tin optimistic của người gửi.
+                      sender_name: message.sender_name === "Bạn"
+                        ? "Bạn"
+                        : (data.sender_name || message.sender_name),
+                      created_at: data.created_at || message.created_at,
+                    }
+                  : message);
+              }
+            }
             return [...prev, {
-              id: undefined,
+              id: data.id,
+              client_message_id: clientMessageId,
               sender_name: data.sender_name || (data.sender_role === "student" ? "Sinh viên" : "Mentor"),
               sender_role: data.sender_role,
               content: data.content,
@@ -925,7 +944,9 @@ function MockRoomPageContent() {
     if (!content.trim()) return;
 
     const isStudentSender = myRoleRef.current === "student";
+    const clientMessageId = crypto.randomUUID();
     const answerMsg = {
+      client_message_id: clientMessageId,
       sender_name: "Bạn",
       sender_role: isStudentSender ? "student" : "mentor",
       content: content,
@@ -941,7 +962,11 @@ function MockRoomPageContent() {
 
     // 2) Chat / STT → signaling WS (lưu DB + relay cho peer)
     if (signalWsRef.current && signalWsRef.current.readyState === WebSocket.OPEN) {
-      signalWsRef.current.send(JSON.stringify({ type: "chat", content: content }));
+      signalWsRef.current.send(JSON.stringify({
+        type: "chat",
+        content,
+        client_message_id: clientMessageId,
+      }));
     } else {
       // Fallback: WS chưa sẵn sàng → lưu trực tiếp qua REST (vẫn lưu được lịch sử)
       try {
@@ -1461,7 +1486,7 @@ function MockRoomPageContent() {
                 const initials = (msg.sender_name === "Bạn" ? (userRef.current?.full_name || "Bạn") : msg.sender_name).split(' ').map(n => n[0]).join('').substring(0, 2).toUpperCase();
                 
                 return (
-                  <div key={msg.id || index} className={`flex gap-3 ${isMine ? "flex-row-reverse" : ""}`}>
+                  <div key={msg.client_message_id || msg.id || index} className={`flex gap-3 ${isMine ? "flex-row-reverse" : ""}`}>
                     <div className={`w-8 h-8 rounded-full flex-shrink-0 flex items-center justify-center text-xs font-bold shadow-sm mt-1 border ${avatarColor}`}>
                       {initials}
                     </div>
