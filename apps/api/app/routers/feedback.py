@@ -11,7 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm.attributes import flag_modified
 
 from app.core.database import get_db
-from app.core.deps import get_current_user, require_role
+from app.core.deps import require_role
 from app.models.analysis_job import AnalysisJob
 from app.models.assessment import CodeAnalysis, Evaluation, Report
 from app.models.booking import MockBooking
@@ -197,7 +197,7 @@ async def scan_user_features(user: User, db: AsyncSession) -> tuple[List[str], D
     include_in_schema=False,
 )
 async def get_user_feedback_context(
-    user: User = Depends(get_current_user),
+    user: User = Depends(require_role("student")),
     db: AsyncSession = Depends(get_db),
 ) -> FeedbackUserContextResponse:
     """Tự động nhận diện current_plan, has_submitted, và quét các bảng
@@ -253,7 +253,7 @@ async def get_user_feedback_context(
 )
 async def submit_feedback(
     req: FeedbackCreate,
-    user: User = Depends(get_current_user),
+    user: User = Depends(require_role("student")),
     db: AsyncSession = Depends(get_db),
 ) -> FeedbackSubmitResult:
     """Lưu feedback, cộng thật user.profile_data['mock_ai_trial_tickets'] += 1 và commit."""
