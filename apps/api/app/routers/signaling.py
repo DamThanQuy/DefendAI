@@ -132,6 +132,9 @@ async def meeting_signal(
                 content = (data.get("content") or "").strip()
                 if not content:
                     continue
+                client_message_id = data.get("client_message_id")
+                if not isinstance(client_message_id, str) or len(client_message_id) > 100:
+                    client_message_id = None
                 sender_role = "mentor" if (user.roles and any(r.name == "mentor" for r in user.roles)) else "student"
                 sender_name = user.full_name or user.email or "Bạn"
                 async with async_session_maker() as db:
@@ -145,6 +148,8 @@ async def meeting_signal(
                     created_at = saved.created_at.isoformat() if saved.created_at else datetime.utcnow().isoformat()
                 chat_msg = {
                     "type": "chat",
+                    "id": saved.id,
+                    "client_message_id": client_message_id,
                     "content": content,
                     "sender_name": sender_name,
                     "sender_role": sender_role,
