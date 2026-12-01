@@ -252,16 +252,23 @@ export function UploadZone({
                   (xhr.status === 403
                     ? "Bạn đã đạt giới hạn 3 tài liệu trong tháng này của gói Miễn phí. Hãy nâng cấp lên gói Premium để upload không giới hạn."
                     : `HTTP ${xhr.status}`);
-                setError(msg);
+                const isArchiveIntegrityError =
+                  typeof msg === "string" &&
+                  /integrity check failed|not a valid archive/i.test(msg);
+                const displayMsg =
+                  isArchiveIntegrityError && file.name.toLowerCase().endsWith(".zip")
+                    ? "Không thể xác thực file ZIP sau khi tải lên. File có thể không hợp lệ, bị hỏng hoặc lỗi khi ghép dữ liệu. Hãy kiểm tra file rồi thử tải lại."
+                    : msg;
+                setError(displayMsg);
                 if (
                   xhr.status === 403 ||
-                  (typeof msg === "string" &&
-                    (msg.includes("giới hạn") || msg.includes("nâng cấp") || msg.toLowerCase().includes("quota")))
+                  (typeof displayMsg === "string" &&
+                    (displayMsg.includes("giới hạn") || displayMsg.includes("nâng cấp") || displayMsg.toLowerCase().includes("quota")))
                 ) {
                   setIsQuotaError(true);
                 }
-                emitProgress({ progress, loaded: 0, total: file.size, speed: 0, eta: null, status: "error", error: msg });
-                reject(new Error(msg));
+                emitProgress({ progress, loaded: 0, total: file.size, speed: 0, eta: null, status: "error", error: displayMsg });
+                reject(new Error(displayMsg));
               }
             } catch (e) {
               setError("Phản hồi từ server không hợp lệ");
